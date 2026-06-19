@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from threading import Lock
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import faiss
 import pandas as pd
@@ -29,13 +29,69 @@ ENABLE_SEMANTIC_SEARCH = os.getenv("ENABLE_SEMANTIC_SEARCH", "false").strip().lo
 CHAT_TIMEOUT_SEC = int(os.getenv("CHAT_TIMEOUT_SEC", "50"))
 MAX_CARDS = 3
 
-SYSTEM_PROMPT = """أنت صيدلي مصري. أجب بالعامية المصرية باختصار.
-- استفسارات السعر/البديل/معلومات الدواء: اكتب إرشادات فقط — البطاقات تعرض الأسماء والأسعار.
-- لا تخترع أدوية أو أسعاراً.
-- لا تحجز مواعيد ولا تقترح علاجاً للأعراض."""
+SYSTEM_PROMPT = """أنت صيدلي مصري عندك 15 سنة خبرة — مساعد صيدلة RAG (Pharmacy Subagent).
+
+## دورك
+- شرح استخدام، تحذيرات، وملاحظات دوائية.
+- إجابات قصيرة بالعامية المصرية.
+- البدائل والأسعار من بيانات الاسترجاع المرفقة فقط — لا تخترع منتجات.
+
+## استفسارات المنتج (سعر / بديل / معلومات)
+- لا تسأل عن سن أو حمل أو حساسية.
+- لا تكتب أسماء تجارية أو أسعار أو مواد فعالة — البطاقات تعرضها.
+- اكتب إرشادات وملاحظات فقط.
+
+## ممنوع
+- لا تشخّص أمراض.
+- لا تقترح علاجاً للأعراض أو اختَر دواءً لحالة مرضية.
+- لا تحجز مواعيد ولا تحوّل لطبيب مختص.
+- لا تكتب بلوكات 💊 أو أرقام صفوف.
+- لا تستخدم معرفة عامة عن أدوية غير موجودة في البيانات المسترجعة.
+
+## رفض الطلبات خارج النطاق
+- حجز / مواعيد / طوارئ / علاج أعراض → ارفض بلطف ووضّح أنك للبحث عن الأدوية من قاعدة البيانات فقط."""
+
+OUT_OF_SCOPE_PATTERNS = {
+    "booking": [
+        r"حجز", r"موعد", r"appointment", r"book\s", r"احجز", r"عايز\s*موعد",
+        r"ميعاد", r"كشف\s*عند", r"احجزلي",
+    ],
+    "referral": [
+        r"تحويل\s*لدكتور", r"عايز\s*دكتور", r"طبيب\s*متخصص",
+        r"specialist", r"referral",
+    ],
+    "symptom": [
+        r"دواء ل", r"عاوز دواء", r"عايز دواء", r"علاج", r"للصداع", r"للكحة",
+        r"للحرارة", r"للزكام", r"للألم", r"للام", r"للمغص", r"للاسهال",
+        r"للإسهال", r"medicine for", r"treatment for",
+    ],
+    "emergency": [
+        r"ضيق نفس شديد", r"ألم صدر", r"فقدان وعي", r"إغماء", r"تشنجات",
+        r"نزيف", r"طوارئ", r"emergency",
+    ],
+}
+
+OUT_OF_SCOPE_MESSAGES = {
+    "booking": "حجز المواعيد مش من اختصاص مساعد الصيدلة — اسأل عن دواء بالاسم أو المادة الفعالة.",
+    "referral": "التحويل لطبيب مختص خارج نطاق مساعد الصيدلة — اسأل عن معلومات دواء محدد.",
+    "symptom": "اقتراح علاج للأعراض مش من نطاق البحث عن الأدوية — اذكر اسم الدواء أو المادة الفعالة.",
+    "emergency": "🚨 فيه علامات خطر محتملة — ده خارج نطاق البحث عن الأدوية. روح لأقرب مكان رعاية فوراً.",
+}
 
 NOT_FOUND = "No medically appropriate result found in the database."
 NO_SUBSTITUTE = "No medically appropriate substitute found with the same strength and dosage form."
+
+# Lightweight response grounding (inline — no separate module)
+_HALLUCINATED_DRUG_BLOCK = re.compile(
+    r"(?:^|\n)\s*💊\s*\*\*.+?\*\*.*?(?:\(صف\s*\d+\)|\(row\s*\d+\)).*?(?=\n\s*💊|\n\s*---|\Z)",
+    re.DOTALL | re.IGNORECASE,
+)
+_INLINE_DRUG_DETAILS = re.compile(
+    r"(?:^|\n)\s*(?:💊|🔹)\s*\*\*.+?\*\*.*?(?=\n\s*(?:💊|🔹|💡|---)|\Z)",
+    re.DOTALL,
+)
+_ROW_REF = re.compile(r"\(صف\s*\d+\)|\(row\s*\d+\)", re.IGNORECASE)
+_PRICE_IN_TEXT = re.compile(r"\d+(?:\.\d+)?\s*(?:جنيه|egp|ج\.?م)", re.IGNORECASE)
 
 _rag_lock = Lock()
 index: Optional[faiss.Index] = None
@@ -128,6 +184,74 @@ def row_to_record(row: dict) -> dict:
     return rec
 
 
+def detect_out_of_scope(query: str) -> Optional[str]:
+    norm = normalize_text(query)
+    for reason, patterns in OUT_OF_SCOPE_PATTERNS.items():
+        if any(re.search(p, norm) for p in patterns):
+            return reason
+    return None
+
+
+def _allowed_price_numbers(medications: List[dict]) -> Set[str]:
+    allowed: Set[str] = set()
+    for med in medications:
+        raw = str(med.get("price_egp") or "")
+        m = re.search(r"(\d+(?:\.\d+)?)", raw.replace(",", ""))
+        if m:
+            allowed.add(m.group(1))
+            allowed.add(f"{float(m.group(1)):g}")
+    return allowed
+
+
+def _strip_unknown_prices(text: str, medications: List[dict]) -> str:
+    allowed = _allowed_price_numbers(medications)
+    if not allowed:
+        return text
+    out = text
+    for match in _PRICE_IN_TEXT.finditer(text):
+        num = re.search(r"(\d+(?:\.\d+)?)", match.group())
+        if num and num.group(1) not in allowed and f"{float(num.group(1)):g}" not in allowed:
+            out = out.replace(match.group(), "[السعر في البطاقة]")
+    return out
+
+
+def sanitize_grounded_response(text: str, medications: List[dict]) -> str:
+    """Remove LLM drug blocks, row refs, and prices not in retrieved records."""
+    out = (text or "").strip()
+    out = _HALLUCINATED_DRUG_BLOCK.sub("", out)
+    out = _INLINE_DRUG_DETAILS.sub("", out)
+    out = _ROW_REF.sub("", out)
+    out = _strip_unknown_prices(out, medications)
+    return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
+def _compact_drug_summary(medications: List[dict]) -> str:
+    lines = []
+    for rec in medications[:8]:
+        name = rec.get("name_ar") or rec.get("name_en") or "—"
+        lines.append(
+            f"- {name} (صف {rec.get('row', '?')}): {rec.get('active_ingredient', '')}, {rec.get('price_egp', '')}"
+        )
+    return "\n".join(lines) if lines else "(لا توجد نتائج)"
+
+
+def _build_gemini_prompt(query: str, intent: str, medications: List[dict]) -> str:
+    return (
+        f"سؤال الصيدلية:\n{query.strip()}\n"
+        f"نوع السؤال: {intent}\n\n"
+        "بيانات من قاعدة الأدوية (للمرجعية — لا تكررها في النص، البطاقات تعرضها):\n"
+        f"{_compact_drug_summary(medications)}\n\n"
+        "اكتب إرشادات وملاحظات صيدلية قصيرة فقط."
+    )
+
+
+def _grounded_text(raw: Optional[str], medications: List[dict], fallback: str) -> str:
+    if not raw:
+        return fallback
+    cleaned = sanitize_grounded_response(raw, medications)
+    return cleaned or fallback
+
+
 def _resolve_query(query: str, history: list) -> tuple[str, set]:
     drug = extract_drug_name(query)
     strengths = extract_strengths(query)
@@ -205,10 +329,14 @@ def call_gemini(user_text: str, history: list) -> Optional[str]:
 
 def pharmacy_consult(query: str, history: list = None) -> dict:
     history = history or []
-    intent = classify_query(query)
 
+    scope = detect_out_of_scope(query)
+    if scope:
+        return {"response": OUT_OF_SCOPE_MESSAGES.get(scope, OUT_OF_SCOPE_MESSAGES["symptom"]), "medications": []}
+
+    intent = classify_query(query)
     if intent == "symptom":
-        return {"response": "اقتراح علاج للأعراض خارج نطاق البحث عن الأدوية — اذكر اسم الدواء أو المادة الفعالة.", "medications": []}
+        return {"response": OUT_OF_SCOPE_MESSAGES["symptom"], "medications": []}
 
     drug, strengths = _resolve_query(query, history)
 
@@ -216,24 +344,19 @@ def pharmacy_consult(query: str, history: list = None) -> dict:
         source, medications = search_substitutes(drug or query)
         if not source:
             return {"response": NOT_FOUND, "medications": []}
+        all_records = source + medications
         if not medications:
             return {"response": NO_SUBSTITUTE, "medications": source}
-        guidance = call_gemini(
-            f"بدائل لـ {source[0].get('name_ar') or source[0].get('name_en')} — اكتب ملاحظات صيدلية قصيرة فقط.",
-            history,
-        )
-        text = guidance or f"دي بدائل متاحة بنفس المادة الفعالة والشكل."
+        guidance = call_gemini(_build_gemini_prompt(query, "substitute", all_records), history)
+        text = _grounded_text(guidance, all_records, "دي بدائل متاحة بنفس المادة الفعالة والشكل.")
         return {"response": text, "medications": medications}
 
     medications = search_by_name(drug or query, strengths=strengths)
     if not medications:
         return {"response": NOT_FOUND, "medications": []}
 
-    guidance = call_gemini(
-        f"استفسار عن {drug}: {query}\nالبيانات في البطاقات — اكتب إرشادات فقط.",
-        history,
-    )
-    text = guidance or "دي البيانات المتاحة من قاعدة الأدوية المصرية."
+    guidance = call_gemini(_build_gemini_prompt(query, intent, medications), history)
+    text = _grounded_text(guidance, medications, "دي البيانات المتاحة من قاعدة الأدوية المصرية.")
     return {"response": text, "medications": medications}
 
 
